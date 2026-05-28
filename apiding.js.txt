@@ -1,0 +1,83 @@
+const fetch = require('node-fetch');
+
+const COZE_TOKEN = process.env.COZE_TOKEN;
+const COZE_BOT_ID = process.env.COZE_BOT_ID;
+const DING_CLIENT_ID = process.env.DING_CLIENT_ID;
+const DING_CLIENT_SECRET = process.env.DING_CLIENT_SECRET;
+
+let dingTokenCache = { token: '', expire: 0 };
+
+async function getDingToken() {
+  const now = Date.now();
+  if (dingTokenCache.token && now < dingTokenCache.expire) {
+    return dingTokenCache.token;
+  }
+  const res = await fetch(
+    `https://oapi.dingtalk.com/gettoken?appkey=${DING_CLIENT_ID}&appsecret=${DING_CLIENT_SECRET}`
+  );
+  const json = await res.json();
+  dingTokenCache = {
+    token: json.access_token,
+    expire: now + 7200 * 1000
+  };
+  return json.access_token;
+}
+
+async function callCoze(userMsg) {
+  const res = await fetch('https://api.coze.cn/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${COZE_TOKEN}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      bot_id: COZE_BOT_ID,
+      user_id: 'ding-private-user',
+      messages: [{ role: 'user', content: userMsg }]
+    })
+  });
+  const data = await res.json();
+  let answer = '';
+  if (data.messages) {
+    for (const m of data.messages) {
+      if (m.role === 'assistant') answer += m.content;
+    }
+  }
+  return answer || '抱歉，我暂时无法回答。';
+}
+
+async function sendDingReply(token, userId, text) {
+  await fetch(`https://oapi.dingtalk.com/robot/send?access_token=${token}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      msgtype: 'text',
+      text: { content: text },
+      userid: userId
+    })
+  });
+}
+
+module.exports = async (req, res) => {
+  if (req.method !== 'POST') {
+    return res.status(405).send('Method Not Allowed');
+  }
+  try {
+    const body = req.body;
+    if (body.type !== 'message' || body.msgtype !== 'text' || body.robotCode) {
+      return res.status(200).send('ignore');
+    }
+    const userMsg = body.text?.content?.trim() || '';
+    const userId = body.senderStaffId;
+    if (!userMsg || !userId) {
+      return res.status(200).send('no msg');
+    }
+    const answer = await callCoze(userMsg);
+    const token = await getDingToken();
+    await sendDingReply(token, userId, answer);
+    res.status(200).send('ok');
+  } catch (e) {
+    console.error(e);
+    res.status(500).send('error');
+  }
+};
